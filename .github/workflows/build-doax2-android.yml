@@ -1,0 +1,397 @@
+name: Build DOAX2 Android (arm64 runner)
+
+# Put this next to your Carbon workflow in .github/workflows/.
+# It clones the public DOAX2 repo at build time (no fork) and translates
+# scripts/build-android.ps1 + generate-code.ps1 + setup-sdk.ps1 to bash.
+#
+# UNTESTED. Things to verify on the first run:
+#  1. The SDK has a CMake preset called linux-arm64-release (build-sdk.ps1 not seen).
+#  2. The SDK build installs/produces a `rexglue` binary (host codegen tool).
+#  3. DOAX2 pins NDK 27.2.12479018; this uses your r28c community build.
+#
+# Keep the repo PRIVATE: generated code and the APK contain the game's translated code.
+
+on:
+  workflow_dispatch:
+    inputs:
+      install_system_packages:
+        description: "apt install deps + LLVM 20 (needs passwordless sudo)"
+        type: boolean
+        default: false
+      doax2_ref:
+        description: "DOAX2 commit/tag to build (default = v1.2.2)"
+        type: string
+        default: "ba915ce"
+      skip_sdk_build:
+        description: "Reuse the rexglue host tool built by a previous run"
+        type: boolean
+        default: false
+      skip_native:
+        description: "Reuse native libs from the previous run, rebuild Java + APK only"
+        type: boolean
+        default: false
+      upload_apk:
+        description: "Upload the APK as an artifact (visible to anyone who can see the repo)"
+        type: boolean
+        default: false
+
+# Same group as the Carbon workflow so they never run at the same time on one VM.
+concurrency:
+  group: carbon-android-arm64
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  DOAX2_REPO: https://github.com/hibikifukui22/Dead-or-Alive-Xtreme-2-Recompilation.git
+  DOAX2_REF: ${{ inputs.doax2_ref }}
+  # default.xex of the retail disc (title ID 544307D2), from the DOAX2 README
+  XEX_SHA256: c4a14853e1f7af951be34f380604113703638780b36d5e74e674fe7431992870
+  NDK_VERSION: 28.2.13676358
+  CMAKE_VERSION: 3.30.5
+  NDK_URL: https://github.com/HomuHomu833/android-ndk-custom/releases/download/r28/android-ndk-r28c-aarch64-linux-musl.tar.xz
+  AAPT2_SDK_URL: https://github.com/HomuHomu833/android-sdk-custom/releases/download/35.0.2/android-sdk-aarch64-linux-musl.tar.xz
+  CMDLINE_TOOLS_URL: https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+  # Optional: set these repo variables to pin the community downloads
+  NDK_SHA256: ${{ vars.NDK_SHA256 }}
+  AAPT2_SDK_SHA256: ${{ vars.AAPT2_SDK_SHA256 }}
+  # Optional: override where default.xex lives on the runner
+  GAME_DIR_VAR: ${{ vars.DOAX2_GAME_DIR }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: [self-hosted, linux, ARM64]
+    timeout-minutes: 360
+
+    steps:
+      - name: Preflight (arch, default.xex, disk, memory)
+        run: |
+          [ "$(uname -m)" = "aarch64" ] || { echo "::error::Runner is $(uname -m), expected aarch64"; exit 1; }
+
+          GAME_DIR="${GAME_DIR_VAR:-$HOME/doax2/game}"
+          if [ ! -f "$GAME_DIR/default.xex" ]; then
+            echo "::error::$GAME_DIR/default.xex not found. Copy it there (or set repo variable DOAX2_GAME_DIR)."
+            exit 1
+          fi
+          actual="$(sha256sum "$GAME_DIR/default.xex" | cut -d' ' -f1)"
+          if [ "$actual" != "$XEX_SHA256" ]; then
+            echo "::error::default.xex SHA-256 mismatch (got $actual). Only the retail disc, title ID 544307D2, is supported."
+            exit 1
+          fi
+          echo "default.xex OK"
+
+          W="$(dirname "$GITHUB_WORKSPACE")"
+          TOOLS="$W/_tools"
+          mkdir -p "$TOOLS" "$W/_out"
+
+          avail_gb="$(df -BG --output=avail "$W" | tail -1 | tr -dc '0-9')"
+          [ "$avail_gb" -ge 40 ] || echo "::warning::Only ${avail_gb} GB free on the runner disk"
+
+          mem_gb="$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo)"
+          jobs=$(( mem_gb / 2 ))
+          [ "$jobs" -gt "$(nproc)" ] && jobs="$(nproc)"
+          [ "$jobs" -lt 1 ] && jobs=1
+          echo "RAM ${mem_gb} GB, using ${jobs} parallel jobs"
+
+          {
+            echo "W=$W"
+            echo "TOOLS=$TOOLS"
+            echo "GAME_DIR=$GAME_DIR"
+            echo "SRC=$W/doax2-src"
+            echo "SDK_DIR=$W/doax2-src/sdk/rexglue-sdk"
+            echo "ANDROID_HOME=$TOOLS/android-sdk"
+            echo "ANDROID_SDK_ROOT=$TOOLS/android-sdk"
+            echo "CM_DIR=$TOOLS/cmake-$CMAKE_VERSION"
+            echo "JOBS=$jobs"
+          } >> "$GITHUB_ENV"
+
+      - name: Install system packages (optional)
+        if: inputs.install_system_packages
+        run: |
+          sudo -n true 2>/dev/null || { echo "::error::Passwordless sudo is not available. Install the packages manually."; exit 1; }
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential git curl ca-certificates unzip zip xz-utils file wget gnupg lsb-release \
+            software-properties-common python3 python3-venv python3-pip ninja-build pkg-config \
+            openjdk-17-jdk-headless zipalign \
+            libvulkan-dev libx11-dev libxcb1-dev libx11-xcb-dev libwayland-dev libxkbcommon-dev \
+            libgtk-3-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev
+          if ! command -v clang-20 >/dev/null; then
+            curl -fsSL https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
+            chmod +x "$RUNNER_TEMP/llvm.sh"
+            sudo "$RUNNER_TEMP/llvm.sh" 20
+          fi
+
+      - name: Check host tools
+        run: |
+          missing=()
+          for c in git curl unzip xz file python3 ninja java javac keytool clang-20 clang++-20; do
+            command -v "$c" >/dev/null || missing+=("$c")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing on the runner: ${missing[*]}. Re-run with install_system_packages=true or install them."
+            exit 1
+          fi
+          major="$(java -version 2>&1 | sed -n '1s/.*version "\([0-9]*\).*/\1/p')"
+          [ "${major:-0}" -ge 17 ] || { echo "::error::JDK 17+ required (found ${major:-none})"; exit 1; }
+          JAVA_HOME="$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          clang++-20 --version | head -1
+
+      - name: CMake 3.30.5 (arm64) and ninja wrapper
+        run: |
+          if [ ! -x "$CM_DIR/bin/cmake" ]; then
+            curl -fL --retry 3 -o "$RUNNER_TEMP/cmake.tgz" \
+              "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-aarch64.tar.gz"
+            rm -rf "$CM_DIR"; mkdir -p "$CM_DIR"
+            tar -xzf "$RUNNER_TEMP/cmake.tgz" -C "$CM_DIR" --strip-components=1
+            rm -f "$RUNNER_TEMP/cmake.tgz"
+          fi
+          REAL_NINJA="$(PATH=/usr/local/bin:/usr/bin:/bin command -v ninja)"
+          printf '#!/usr/bin/env bash\nexec "%s" -j "${NINJA_JOBS:-%s}" "$@"\n' "$REAL_NINJA" "$JOBS" > "$CM_DIR/bin/ninja"
+          chmod +x "$CM_DIR/bin/ninja"
+          echo "$CM_DIR/bin" >> "$GITHUB_PATH"
+          "$CM_DIR/bin/cmake" --version | head -1
+
+      - name: Android SDK (platform 35, build-tools 35.0.0)
+        run: |
+          mkdir -p "$ANDROID_HOME"
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKM" ]; then
+            curl -fL --retry 3 -o "$RUNNER_TEMP/cmdtools.zip" "$CMDLINE_TOOLS_URL"
+            rm -rf "$RUNNER_TEMP/cmdtools"; mkdir -p "$RUNNER_TEMP/cmdtools"
+            unzip -q "$RUNNER_TEMP/cmdtools.zip" -d "$RUNNER_TEMP/cmdtools"
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            rm -rf "$ANDROID_HOME/cmdline-tools/latest"
+            mv "$RUNNER_TEMP/cmdtools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+            rm -rf "$RUNNER_TEMP/cmdtools" "$RUNNER_TEMP/cmdtools.zip"
+          fi
+          yes | "$SDKM" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKM" --sdk_root="$ANDROID_HOME" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: aarch64 aapt2 (Google ships x86_64 only)
+        run: |
+          AAPT2_DIR="$TOOLS/aapt2-arm64"
+          if [ ! -x "$AAPT2_DIR/aapt2" ]; then
+            dl="$RUNNER_TEMP/sdkdl"
+            rm -rf "$dl"; mkdir -p "$dl" "$AAPT2_DIR"
+            curl -fL --retry 3 -o "$dl/sdk.tar.xz" "$AAPT2_SDK_URL"
+            if [ -n "${AAPT2_SDK_SHA256:-}" ]; then
+              echo "$AAPT2_SDK_SHA256  $dl/sdk.tar.xz" | sha256sum -c - || { echo "::error::aapt2 archive hash mismatch"; exit 1; }
+            fi
+            tar -xJf "$dl/sdk.tar.xz" -C "$dl"
+            found="$(find "$dl" -type f -name aapt2 | sort -V | tail -1)"
+            [ -n "$found" ] || { echo "::error::No aapt2 inside $AAPT2_SDK_URL"; exit 1; }
+            cp -a "$(dirname "$found")/." "$AAPT2_DIR/"
+            chmod +x "$AAPT2_DIR/aapt2"
+            rm -rf "$dl"
+          fi
+          file "$AAPT2_DIR/aapt2" | grep -q 'ARM aarch64' || { echo "::error::aapt2 is not an aarch64 binary"; exit 1; }
+          "$AAPT2_DIR/aapt2" version
+          echo "AAPT2=$AAPT2_DIR/aapt2" >> "$GITHUB_ENV"
+
+      - name: zipalign (aarch64)
+        run: |
+          Z=""
+          for c in "$TOOLS/aapt2-arm64/zipalign" "$(command -v zipalign || true)"; do
+            if [ -n "$c" ] && [ -x "$c" ] && file -L "$c" | grep -q 'ARM aarch64'; then Z="$c"; break; fi
+          done
+          if [ -z "$Z" ] && sudo -n true 2>/dev/null; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y zipalign || true
+            c="$(command -v zipalign || true)"
+            [ -n "$c" ] && file -L "$c" | grep -q 'ARM aarch64' && Z="$c"
+          fi
+          [ -n "$Z" ] || { echo "::error::No aarch64 zipalign found. Run: sudo apt-get install zipalign"; exit 1; }
+          echo "ZIPALIGN=$Z" >> "$GITHUB_ENV"
+          echo "zipalign: $Z"
+
+      - name: Android NDK r28c (aarch64 host build) and smoke test
+        run: |
+          NDK_DIR="$ANDROID_HOME/ndk/$NDK_VERSION"
+          if [ ! -f "$NDK_DIR/source.properties" ]; then
+            dl="$RUNNER_TEMP/ndk-dl"
+            rm -rf "$dl"; mkdir -p "$dl" "$ANDROID_HOME/ndk"
+            curl -fL --retry 3 -o "$dl/ndk.tar.xz" "$NDK_URL"
+            if [ -n "${NDK_SHA256:-}" ]; then
+              echo "$NDK_SHA256  $dl/ndk.tar.xz" | sha256sum -c - || { echo "::error::NDK archive hash mismatch"; exit 1; }
+            fi
+            tar -xJf "$dl/ndk.tar.xz" -C "$dl"
+            src="$(find "$dl" -maxdepth 2 -name source.properties -printf '%h\n' | head -1)"
+            [ -n "$src" ] || { echo "::error::source.properties not found in the NDK archive"; exit 1; }
+            rm -rf "$NDK_DIR"; mv "$src" "$NDK_DIR"
+            rm -rf "$dl"
+          fi
+          grep -Eq "^Pkg.Revision *= *$NDK_VERSION" "$NDK_DIR/source.properties" || {
+            echo "::error::NDK revision is not $NDK_VERSION:"; cat "$NDK_DIR/source.properties"; exit 1; }
+          PRE="$NDK_DIR/toolchains/llvm/prebuilt"
+          if [ ! -e "$PRE/linux-x86_64" ]; then
+            ln -s "$(ls -1 "$PRE" | head -1)" "$PRE/linux-x86_64"
+          fi
+          printf '#include <string>\nint main(){std::string s("ok");return (int)s.size()-2;}\n' > "$RUNNER_TEMP/t.cpp"
+          "$PRE/linux-x86_64/bin/aarch64-linux-android29-clang++" -std=c++23 -O1 \
+            "$RUNNER_TEMP/t.cpp" -o "$RUNNER_TEMP/t.out"
+          file "$RUNNER_TEMP/t.out" | grep -q 'ARM aarch64' || { echo "::error::NDK smoke test produced a non-aarch64 binary"; exit 1; }
+          echo "NDK_DIR=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK smoke test OK"
+
+      - name: Clone DOAX2 (no fork) and submodules
+        run: |
+          cd "$W"
+          [ -d doax2-src/.git ] || git clone "$DOAX2_REPO" doax2-src
+          cd doax2-src
+          git fetch --tags origin
+          git checkout --force "$DOAX2_REF"
+          git submodule sync --recursive
+          git submodule update --init --recursive --force --jobs 4
+          echo "DOAX2 at $(git rev-parse --short HEAD), SDK at $(git -C sdk/rexglue-sdk rev-parse --short HEAD)"
+          echo "VERSION: $(cat VERSION)"
+
+      - name: Apply the DOAX2 SDK patch (as setup-sdk.ps1)
+        run: |
+          PATCH="$SRC/patches/rexglue-sdk/0001-doax2-runtime-changes.patch"
+          if git -C "$SDK_DIR" apply --reverse --check "$PATCH" 2>/dev/null; then
+            echo "SDK patch already applied."
+          else
+            git -C "$SDK_DIR" apply --check "$PATCH" || { echo "::error::The SDK patch does not apply; is the SDK submodule at the pinned commit?"; exit 1; }
+            git -C "$SDK_DIR" apply "$PATCH"
+            echo "SDK patch applied."
+          fi
+
+      - name: Build the rexglue host tool (linux-arm64)
+        run: |
+          find_host() {
+            { find "$SDK_DIR/out" -type f -name rexglue -perm -u+x 2>/dev/null | grep '/install/' ;
+              find "$SDK_DIR/out" -type f -name rexglue -perm -u+x 2>/dev/null ; } | head -1
+          }
+          HOST="$(find_host || true)"
+          if [ "${{ inputs.skip_sdk_build }}" = "true" ] && [ -n "$HOST" ]; then
+            echo "Reusing $HOST"
+          else
+            cd "$SDK_DIR"
+            if ! cmake --preset linux-arm64-release; then
+              echo "::error::SDK preset linux-arm64-release failed. Presets available:"
+              cmake --list-presets || true
+              exit 1
+            fi
+            cmake --build --preset linux-arm64-release --parallel "$JOBS"
+            cmake --install out/build/linux-arm64-release --prefix "$SDK_DIR/out/install/linux-arm64" || \
+              echo "::warning::cmake --install failed; falling back to the build directory"
+            HOST="$(find_host || true)"
+          fi
+          [ -n "$HOST" ] || { echo "::error::No rexglue binary found under $SDK_DIR/out"; exit 1; }
+          file "$HOST" | grep -q 'ARM aarch64' || { echo "::error::$HOST is not aarch64"; exit 1; }
+          echo "HOST_TOOL=$HOST" >> "$GITHUB_ENV"
+          "$HOST" --help 2>&1 | head -5 || true
+
+      - name: Code generation from default.xex (as generate-code.ps1)
+        if: "!inputs.skip_native"
+        run: |
+          cd "$SRC"
+          mkdir -p game
+          cp -f "$GAME_DIR/default.xex" game/default.xex
+          "$HOST_TOOL" codegen doax2_manifest.toml --ignore-stamp
+          if grep -rqE 'FATAL: unresolved|REX_FATAL\("Unresolved' --include='*.cpp' generated/default; then
+            echo "::error::Generated source still contains unresolved calls."
+            exit 1
+          fi
+          echo "codegen OK: $(ls generated/default | wc -l) files"
+
+      - name: Native libraries (NDK, as build-android.ps1)
+        if: "!inputs.skip_native"
+        run: |
+          cd "$SRC"
+          OUT="$SRC/out/android"
+          mkdir -p "$OUT"
+          export NINJA_JOBS="$JOBS"
+          cmake -S . -B "$OUT/game" -G Ninja \
+            -DCMAKE_MAKE_PROGRAM="$CM_DIR/bin/ninja" \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DREXSDK_DIR="$SDK_DIR" \
+            -DREXGLUE_OUTPUT_DIR="$OUT/game-bin" \
+            -DREXGLUE_HOST_TOOL="$HOST_TOOL" \
+            -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_FIDELITYFX=OFF
+          cmake --build "$OUT/game" --target doax2 -- -k 0
+
+      - name: Java, resources, libraries, sign (APK)
+        run: |
+          cd "$SRC"
+          OUT="$SRC/out/android"
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          PLATFORM_JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          PRE="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+          APK_WORK="$OUT/apk"
+          rm -rf "$APK_WORK"
+          mkdir -p "$APK_WORK/classes" "$APK_WORK/dex" "$APK_WORK/assets" "$APK_WORK/lib/arm64-v8a"
+
+          # Java: the app and SDL's activity classes
+          SDL_JAVA="$SDK_DIR/thirdparty/sdl3/android-project/app/src/main/java"
+          [ -d "$SDL_JAVA" ] || { echo "::error::SDL Java sources not found at $SDL_JAVA (submodules?)"; exit 1; }
+          find "$SDL_JAVA" "$SRC/android/src" -name '*.java' > "$APK_WORK/sources.txt"
+          javac -nowarn -encoding UTF-8 -source 8 -target 8 -classpath "$PLATFORM_JAR" \
+            -d "$APK_WORK/classes" @"$APK_WORK/sources.txt"
+          find "$APK_WORK/classes" -name '*.class' > "$APK_WORK/classes.txt"
+          "$BT/d8" --release --min-api 29 --lib "$PLATFORM_JAR" --output "$APK_WORK/dex" @"$APK_WORK/classes.txt"
+
+          # Resources and launcher art
+          cp resources/launcher/background.jpg resources/launcher/logo.png "$APK_WORK/assets/"
+          "$AAPT2" compile --dir android/res -o "$APK_WORK/res.zip"
+          "$AAPT2" link -I "$PLATFORM_JAR" --manifest android/AndroidManifest.xml \
+            -A "$APK_WORK/assets" -o "$APK_WORK/unsigned.apk" "$APK_WORK/res.zip"
+
+          # Native libraries, stripped
+          LIBS="$APK_WORK/lib/arm64-v8a"
+          cp "$PRE/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$LIBS/"
+          for n in libmain.so librexruntime.so librexgpu-xenos.so; do
+            f="$(find "$OUT/game-bin" "$OUT/game" -type f -name "$n" 2>/dev/null | head -1)"
+            [ -n "$f" ] || { echo "::error::$n was not built"; exit 1; }
+            "$PRE/bin/llvm-strip" --strip-unneeded -o "$LIBS/$n" "$f"
+          done
+
+          python3 - "$APK_WORK/unsigned.apk" "$APK_WORK/dex/classes.dex" "$LIBS" <<'PY'
+          import sys, zipfile, pathlib
+          apk, dex, libs = sys.argv[1:4]
+          with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
+              z.write(dex, "classes.dex")
+              for p in sorted(pathlib.Path(libs).iterdir()):
+                  z.write(p, f"lib/arm64-v8a/{p.name}")
+          PY
+
+          # Align and sign. The key lives outside the repo so later builds install over this one.
+          KS="$TOOLS/doax2-test.keystore"
+          if [ ! -f "$KS" ]; then
+            keytool -genkeypair -keystore "$KS" -storepass android -keypass android -alias test \
+              -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=DOAX2 Recomp Test"
+          fi
+          "$ZIPALIGN" -f 4 "$APK_WORK/unsigned.apk" "$APK_WORK/aligned.apk"
+          mkdir -p "$OUT/apk-out"
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          APK="$OUT/apk-out/DOAX2-Recomp-v${VERSION}-android-arm64-run${GITHUB_RUN_NUMBER}.apk"
+          "$BT/apksigner" sign --v4-signing-enabled false --ks "$KS" --ks-pass pass:android --out "$APK" "$APK_WORK/aligned.apk"
+          "$BT/apksigner" verify "$APK"
+          cp "$APK" "$W/_out/"
+          echo "APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Summary
+        run: |
+          {
+            echo "### DOAX2 APK built"
+            echo "- DOAX2 commit: \`$(git -C "$SRC" rev-parse --short HEAD)\`"
+            echo "- File on runner: \`$W/_out/$(basename "$APK")\`"
+            echo "- SHA-256: \`$(sha256sum "$APK" | cut -d' ' -f1)\`"
+            echo "- Size: $(du -h "$APK" | cut -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK (opt-in)
+        if: inputs.upload_apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: doax2-android-arm64-apk
+          path: ${{ env.SRC }}/out/android/apk-out/*.apk
+          retention-days: 3
