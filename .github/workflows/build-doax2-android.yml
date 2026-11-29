@@ -1,3 +1,4 @@
+
 name: Build DOAX2 Android (arm64 runner)
 
 # Put this next to your Carbon workflow in .github/workflows/.
@@ -273,13 +274,16 @@ jobs:
             echo "Reusing $HOST"
           else
             cd "$SDK_DIR"
-            if ! cmake --preset linux-arm64-release; then
-              echo "::error::SDK preset linux-arm64-release failed. Presets available:"
-              cmake --list-presets || true
-              exit 1
-            fi
-            cmake --build --preset linux-arm64-release --parallel "$JOBS"
-            cmake --install out/build/linux-arm64-release --prefix "$SDK_DIR/out/install/linux-arm64" || \
+            cmake --list-presets=build || true
+            cmake --preset linux-arm64 -DCMAKE_BUILD_TYPE=Release
+            # Find the build dir CMake just configured (newest CMakeCache.txt) instead of guessing its name
+            BDIR="$(find "$SDK_DIR/out" -name CMakeCache.txt -not -path '*/CMakeFiles/*' -not -path '*/_deps/*' \
+              -printf '%T@ %h\n' | sort -nr | head -1 | cut -d' ' -f2-)"
+            [ -n "$BDIR" ] || { echo "::error::No CMakeCache.txt under $SDK_DIR/out after configure"; exit 1; }
+            echo "SDK build dir: $BDIR"
+            # --config is ignored by single-config generators and required by multi-config ones
+            cmake --build "$BDIR" --config Release --parallel "$JOBS"
+            cmake --install "$BDIR" --config Release --prefix "$SDK_DIR/out/install/linux-arm64" || \
               echo "::warning::cmake --install failed; falling back to the build directory"
             HOST="$(find_host || true)"
           fi
