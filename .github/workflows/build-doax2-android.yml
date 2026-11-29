@@ -343,6 +343,33 @@ jobs:
             -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_FIDELITYFX=OFF
           cmake --build "$OUT/game" --target doax2 -- -k 0
 
+      - name: Patch launcher - read extra args from "DOAX2 Recomp/extra_args.txt" (on-device experiments)
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, sys
+          p = pathlib.Path(os.environ["SRC"]) / "android/src/org/doax2recomp/LauncherActivity.java"
+          text = p.read_text()
+          if "extra_args.txt" in text:
+              print("already patched"); sys.exit(0)
+          anchor = 'a.add("--hid_mappings_file=" + new File(root, "gamecontrollerdb.txt").getPath());'
+          if text.count(anchor) != 1:
+              sys.exit(f"anchor found {text.count(anchor)} times; LauncherActivity changed upstream?")
+          extra = '''
+                  // extra_args.txt: one --name=value per line, for on-device experiments
+                  java.io.File xaFile = new java.io.File(root, "extra_args.txt");
+                  if (xaFile.isFile()) {
+                      try (java.io.BufferedReader xaReader = new java.io.BufferedReader(new java.io.FileReader(xaFile))) {
+                          String xaLine;
+                          while ((xaLine = xaReader.readLine()) != null) {
+                              xaLine = xaLine.trim();
+                              if (xaLine.startsWith("--")) a.add(xaLine);
+                          }
+                      } catch (java.io.IOException ignored) { }
+                  }'''
+          p.write_text(text.replace(anchor, anchor + extra))
+          print("patched LauncherActivity.java")
+          PY
+
       - name: Java, resources, libraries, sign (APK)
         run: |
           cd "$SRC"
