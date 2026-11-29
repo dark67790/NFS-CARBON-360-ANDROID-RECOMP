@@ -120,7 +120,10 @@ jobs:
             software-properties-common python3 python3-venv python3-pip ninja-build pkg-config \
             openjdk-17-jdk-headless zipalign \
             libvulkan-dev libx11-dev libxcb1-dev libx11-xcb-dev libwayland-dev libxkbcommon-dev \
-            libgtk-3-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev
+            libgtk-3-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev \
+            libxss-dev libxext-dev libxcursor-dev libxi-dev libxfixes-dev libxrandr-dev \
+            libxrender-dev libxtst-dev libxinerama-dev wayland-protocols libdecor-0-dev \
+            libdrm-dev libgbm-dev libgl1-mesa-dev libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev
           if ! command -v clang-20 >/dev/null; then
             curl -fsSL https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
             chmod +x "$RUNNER_TEMP/llvm.sh"
@@ -287,7 +290,10 @@ jobs:
             cd "$SDK_DIR"
             cmake --list-presets=build || true
             # The preset asks for plain "clang"/"clang++"; this runner has the -20 names
+            # No rexglue yet = no good build exists: drop stale state left by earlier failed configures
+            [ -n "$HOST" ] || rm -rf "$SDK_DIR/out/linux-arm64"
             cmake --preset linux-arm64 -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
               -DCMAKE_C_COMPILER="$(command -v clang-20)" \
               -DCMAKE_CXX_COMPILER="$(command -v clang++-20)"
             # Find the build dir CMake just configured (newest CMakeCache.txt) instead of guessing its name
