@@ -26,6 +26,10 @@ on:
         description: "Reuse the rexglue host tool built by a previous run"
         type: boolean
         default: false
+      skip_codegen:
+        description: "Reuse generated/ from the previous run (avoids regenerating and recompiling it)"
+        type: boolean
+        default: false
       skip_native:
         description: "Reuse native libs from the previous run, rebuild Java + APK only"
         type: boolean
@@ -313,7 +317,7 @@ jobs:
           "$HOST" --help 2>&1 | head -5 || true
 
       - name: Code generation from default.xex (as generate-code.ps1)
-        if: "!inputs.skip_native"
+        if: "!inputs.skip_native && !inputs.skip_codegen"
         run: |
           cd "$SRC"
           mkdir -p game
@@ -324,6 +328,30 @@ jobs:
             exit 1
           fi
           echo "codegen OK: $(ls generated/default | wc -l) files"
+
+      - name: Patch SDK - open the perf CSV from the perf_log_csv setting
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, sys
+          p = pathlib.Path(os.environ["SDK_DIR"]) / "src/core/perf/counter.cpp"
+          text = p.read_text()
+          if "csv_open_tried" in text:
+              print("already patched"); sys.exit(0)
+          anchor = "void WriteCsvFrame() {\n"
+          if text.count(anchor) != 1:
+              sys.exit(f"anchor found {text.count(anchor)} times; counter.cpp changed upstream?")
+          add = (
+              "  static bool csv_open_tried = false;\n"
+              "  if (!csv_open_tried) {\n"
+              "    csv_open_tried = true;\n"
+              "    const std::string csv_path = REXCVAR_GET(perf_log_csv);\n"
+              "    if (!csv_path.empty())\n"
+              "      SetCsvLogPath(csv_path);\n"
+              "  }\n"
+          )
+          p.write_text(text.replace(anchor, anchor + add))
+          print("patched counter.cpp")
+          PY
 
       - name: Native libraries (NDK, as build-android.ps1)
         if: "!inputs.skip_native"
