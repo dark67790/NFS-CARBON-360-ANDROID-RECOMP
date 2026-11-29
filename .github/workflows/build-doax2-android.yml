@@ -353,6 +353,60 @@ jobs:
           print("patched counter.cpp")
           PY
 
+      - name: Patch SDK - per-present frame-time CSV (--doax2_frame_csv)
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, sys
+          p = pathlib.Path(os.environ["SDK_DIR"]) / "src/graphics/vulkan/command_processor.cpp"
+          text = p.read_text()
+          if "doax2_frame_csv" in text:
+              print("already patched"); sys.exit(0)
+
+          a1 = 'REXCVAR_DEFINE_BOOL(android_performance_hints, true, "GPU/Vulkan",'
+          a2 = '    REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");\n    return;\n  }\n'
+          for a in (a1, a2):
+              if text.count(a) != 1:
+                  sys.exit(f"anchor found {text.count(a)} times: {a!r}")
+
+          cvar = ('REXCVAR_DEFINE_STRING(doax2_frame_csv, "", "Perf",\n'
+                  '                      "Path to write a per-present frame time CSV (empty = disabled)");\n')
+          logger = '''
+            {
+              // Frame-time CSV: time between guest presents (--doax2_frame_csv=<path>)
+              static std::FILE* frame_csv = nullptr;
+              static bool frame_csv_tried = false;
+              static std::chrono::steady_clock::time_point frame_csv_start;
+              static std::chrono::steady_clock::time_point frame_csv_prev;
+              static unsigned long long frame_csv_index = 0;
+              if (!frame_csv_tried) {
+                frame_csv_tried = true;
+                const std::string frame_csv_path = REXCVAR_GET(doax2_frame_csv);
+                if (!frame_csv_path.empty()) {
+                  frame_csv = std::fopen(frame_csv_path.c_str(), "w");
+                  if (frame_csv) {
+                    std::fputs("frame,time_ms,delta_ms\\n", frame_csv);
+                    frame_csv_start = std::chrono::steady_clock::now();
+                    frame_csv_prev = frame_csv_start;
+                  }
+                }
+              }
+              if (frame_csv) {
+                const auto frame_csv_now = std::chrono::steady_clock::now();
+                const double frame_csv_t =
+                    std::chrono::duration<double, std::milli>(frame_csv_now - frame_csv_start).count();
+                const double frame_csv_d =
+                    std::chrono::duration<double, std::milli>(frame_csv_now - frame_csv_prev).count();
+                frame_csv_prev = frame_csv_now;
+                std::fprintf(frame_csv, "%llu,%.3f,%.3f\\n", frame_csv_index++, frame_csv_t, frame_csv_d);
+                if ((frame_csv_index % 60) == 0) std::fflush(frame_csv);
+              }
+            }
+          '''
+          text = text.replace(a1, cvar + a1).replace(a2, a2 + logger)
+          p.write_text(text)
+          print("patched vulkan/command_processor.cpp")
+          PY
+
       - name: Native libraries (NDK, as build-android.ps1)
         if: "!inputs.skip_native"
         run: |
