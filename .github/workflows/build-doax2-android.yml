@@ -423,10 +423,11 @@ jobs:
           "$ZIPALIGN" -f 4 "$APK_WORK/unsigned.apk" "$APK_WORK/aligned.apk"
           mkdir -p "$OUT/apk-out"
           VERSION="$(tr -d '[:space:]' < VERSION)"
-          APK="$OUT/apk-out/DOAX2-Recomp-v${VERSION}-android-arm64-run${GITHUB_RUN_NUMBER}.apk"
+          APK="$OUT/apk-out/DOAX2-Recomp-v${VERSION}-android-arm64-run${GITHUB_RUN_NUMBER}-$(date +%m%d-%H%M).apk"
           "$BT/apksigner" sign --v4-signing-enabled false --ks "$KS" --ks-pass pass:android --out "$APK" "$APK_WORK/aligned.apk"
           "$BT/apksigner" verify "$APK"
           cp "$APK" "$W/_out/"
+          cp -f "$APK" "$W/_out/DOAX2-latest.apk"
           echo "APK=$APK" >> "$GITHUB_ENV"
 
       - name: Summary
