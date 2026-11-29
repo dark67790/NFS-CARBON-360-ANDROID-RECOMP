@@ -348,6 +348,8 @@ jobs:
           python3 - <<'PY'
           import os, pathlib, sys
           p = pathlib.Path(os.environ["SRC"]) / "android/src/org/doax2recomp/LauncherActivity.java"
+          import subprocess
+          subprocess.run(["git", "-C", os.environ["SRC"], "checkout", "--", "android/src/org/doax2recomp/LauncherActivity.java"], check=True)
           text = p.read_text()
           if "extra_args.txt" in text:
               print("already patched"); sys.exit(0)
@@ -362,10 +364,21 @@ jobs:
                           String xaLine;
                           while ((xaLine = xaReader.readLine()) != null) {
                               xaLine = xaLine.trim();
-                              if (xaLine.startsWith("--")) a.add(xaLine);
+                              if (xaLine.startsWith("--")) {
+                                  int xaEq = xaLine.indexOf('=');
+                                  String xaKey = xaEq >= 0 ? xaLine.substring(0, xaEq + 1) : xaLine + "=";
+                                  for (int xaI = a.size() - 1; xaI >= 0; xaI--) {
+                                      if (a.get(xaI).startsWith(xaKey)) a.remove(xaI);
+                                  }
+                                  a.add(xaLine);
+                              }
                           }
                       } catch (java.io.IOException ignored) { }
-                  }'''
+                  }
+                  // Write the final argument list so it can be checked on the device
+                  try (java.io.FileWriter xaOut = new java.io.FileWriter(new java.io.File(root, "launch_args.txt"))) {
+                      for (String xaArg : a) xaOut.write(xaArg + "\\n");
+                  } catch (java.io.IOException ignored2) { }'''
           p.write_text(text.replace(anchor, anchor + extra))
           print("patched LauncherActivity.java")
           PY
