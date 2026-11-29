@@ -286,7 +286,10 @@ jobs:
           else
             cd "$SDK_DIR"
             cmake --list-presets=build || true
-            cmake --preset linux-arm64 -DCMAKE_BUILD_TYPE=Release
+            # The preset asks for plain "clang"/"clang++"; this runner has the -20 names
+            cmake --preset linux-arm64 -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER="$(command -v clang-20)" \
+              -DCMAKE_CXX_COMPILER="$(command -v clang++-20)"
             # Find the build dir CMake just configured (newest CMakeCache.txt) instead of guessing its name
             BDIR="$(find "$SDK_DIR/out" -name CMakeCache.txt -not -path '*/CMakeFiles/*' -not -path '*/_deps/*' \
               -printf '%T@ %h\n' | sort -nr | head -1 | cut -d' ' -f2-)"
