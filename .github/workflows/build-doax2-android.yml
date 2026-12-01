@@ -653,10 +653,12 @@ jobs:
           # libadrenotools hook libraries: loaded from the app's native library folder
           if [ -f "$SRC/android/third_party/libadrenotools/CMakeLists.txt" ]; then
             for n in libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
-              f="$(find "$OUT/game" -type f -name "$n" 2>/dev/null | head -1)"
+              f="$(find "$OUT/game-bin" "$OUT/game" -type f -name "$n" 2>/dev/null | head -1)"
               if [ -z "$f" ]; then
-                echo "::error::$n was not built (libadrenotools). Shared libraries that were built:"
-                find "$OUT/game" -type f -name '*.so' | head -20
+                echo "::error::$n was not built (libadrenotools). Was skip_native ticked? Shared libraries found:"
+                find "$OUT" -type f -name '*.so' | head -30
+                echo "libadrenotools build dir exists: $([ -d "$OUT/game/libadrenotools" ] && echo yes || echo NO)"
+                grep -iE "adrenotools" "$OUT/game/CMakeCache.txt" 2>/dev/null | head -5 || true
                 exit 1
               fi
               "$PRE/bin/llvm-strip" --strip-unneeded -o "$LIBS/$n" "$f"
