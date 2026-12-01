@@ -424,22 +424,24 @@ jobs:
 
           cvar = ('REXCVAR_DEFINE_DOUBLE(doax2_present_limit_hz, 0.0, "Perf",\n'
                   '                      "Limit guest presents per second (0 = off)");\n')
-          limiter = '''    // Present limiter (--doax2_present_limit_hz=<hz>, 0 = off): swaps follow an absolute schedule
-    {
-      static std::chrono::steady_clock::time_point limit_next{};
-      const double limit_hz = REXCVAR_GET(doax2_present_limit_hz);
-      if (limit_hz > 1.0) {
-        const auto limit_period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            std::chrono::duration<double>(1.0 / limit_hz));
-        const auto limit_now = std::chrono::steady_clock::now();
-        if (limit_next.time_since_epoch().count() == 0 || limit_now > limit_next + limit_period * 2) {
-          limit_next = limit_now;  // first frame, or far behind: restart the schedule
-        }
-        limit_next += limit_period;
-        if (limit_now < limit_next) std::this_thread::sleep_until(limit_next);
-      }
-    }
-'''
+          limiter_lines = [
+              '    // Present limiter (--doax2_present_limit_hz=<hz>, 0 = off): swaps follow an absolute schedule',
+              '    {',
+              '      static std::chrono::steady_clock::time_point limit_next{};',
+              '      const double limit_hz = REXCVAR_GET(doax2_present_limit_hz);',
+              '      if (limit_hz > 1.0) {',
+              '        const auto limit_period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(',
+              '            std::chrono::duration<double>(1.0 / limit_hz));',
+              '        const auto limit_now = std::chrono::steady_clock::now();',
+              '        if (limit_next.time_since_epoch().count() == 0 || limit_now > limit_next + limit_period * 2) {',
+              '          limit_next = limit_now;  // first frame, or far behind: restart the schedule',
+              '        }',
+              '        limit_next += limit_period;',
+              '        if (limit_now < limit_next) std::this_thread::sleep_until(limit_next);',
+              '      }',
+              '    }',
+          ]
+          limiter = "\n".join(limiter_lines) + "\n"
           text = text.replace(a1, cvar + a1).replace(a2, a2 + limiter)
           p.write_text(text)
           print("patched present limiter")
