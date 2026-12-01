@@ -353,6 +353,17 @@ jobs:
           print("patched counter.cpp")
           PY
 
+      - name: libadrenotools (custom Vulkan driver loader)
+        run: |
+          DEST="$SRC/android/third_party/libadrenotools"
+          if [ ! -f "$DEST/CMakeLists.txt" ]; then
+            mkdir -p "$SRC/android/third_party"
+            rm -rf "$DEST"
+            git clone --recurse-submodules https://github.com/bylaws/libadrenotools.git "$DEST"
+          fi
+          echo "libadrenotools at $(git -C "$DEST" rev-parse --short HEAD)"
+          git -C "$DEST" submodule status || true
+
       - name: Patch SDK - per-present frame-time CSV (--doax2_frame_csv)
         run: |
           python3 - <<'PY'
@@ -505,6 +516,106 @@ jobs:
           print("patched LauncherActivity.java")
           PY
 
+      - name: Patch launcher - custom Vulkan driver from "DOAX2 Recomp/drivers/*.zip"
+        run: |
+          cat > "$RUNNER_TEMP/driver_patch.java.txt" <<'JAVA'
+                  // Custom Vulkan driver (Turnip): the newest .zip in "DOAX2 Recomp/drivers" is unpacked into
+                  // the app's private storage and handed to the game. No zip = the phone's own driver.
+                  try {
+                      File xdDir = new File(root, "drivers");
+                      File xdZip = null;
+                      File[] xdFiles = xdDir.listFiles();
+                      if (xdFiles != null) {
+                          for (File xdF : xdFiles) {
+                              if (xdF.isFile() && xdF.getName().toLowerCase().endsWith(".zip")
+                                      && (xdZip == null || xdF.lastModified() > xdZip.lastModified())) {
+                                  xdZip = xdF;
+                              }
+                          }
+                      }
+                      if (xdZip != null) {
+                          String xdKey = xdZip.getName() + "|" + xdZip.length() + "|" + xdZip.lastModified();
+                          File xdOut = new File(getFilesDir(), "driver-" + Integer.toHexString(xdKey.hashCode()));
+                          File xdDone = new File(xdOut, ".done");
+                          if (!xdDone.isFile()) {
+                              xdOut.mkdirs();
+                              java.util.zip.ZipInputStream xdIn = new java.util.zip.ZipInputStream(
+                                      new java.io.BufferedInputStream(new java.io.FileInputStream(xdZip)));
+                              try {
+                                  java.util.zip.ZipEntry xdE;
+                                  byte[] xdBuf = new byte[65536];
+                                  while ((xdE = xdIn.getNextEntry()) != null) {
+                                      if (xdE.isDirectory()) continue;
+                                      String xdName = new File(xdE.getName()).getName();
+                                      if (xdName.isEmpty()) continue;
+                                      java.io.FileOutputStream xdO = new java.io.FileOutputStream(new File(xdOut, xdName));
+                                      try {
+                                          int xdN;
+                                          while ((xdN = xdIn.read(xdBuf)) > 0) xdO.write(xdBuf, 0, xdN);
+                                      } finally {
+                                          xdO.close();
+                                      }
+                                  }
+                              } finally {
+                                  xdIn.close();
+                              }
+                              new java.io.FileWriter(xdDone).close();
+                          }
+                          // Remove unpacked drivers from earlier zips
+                          File[] xdAll = getFilesDir().listFiles();
+                          if (xdAll != null) {
+                              for (File xdD : xdAll) {
+                                  if (xdD.isDirectory() && xdD.getName().startsWith("driver-") && !xdD.equals(xdOut)) {
+                                      File[] xdInner = xdD.listFiles();
+                                      if (xdInner != null) {
+                                          for (File xdI : xdInner) xdI.delete();
+                                      }
+                                      xdD.delete();
+                                  }
+                              }
+                          }
+                          String xdLib = "";
+                          File xdMeta = new File(xdOut, "meta.json");
+                          if (xdMeta.isFile()) {
+                              java.io.BufferedReader xdMr = new java.io.BufferedReader(new java.io.FileReader(xdMeta));
+                              StringBuilder xdSb = new StringBuilder();
+                              String xdL;
+                              while ((xdL = xdMr.readLine()) != null) xdSb.append(xdL).append('\n');
+                              xdMr.close();
+                              xdLib = new org.json.JSONObject(xdSb.toString()).optString("libraryName", "");
+                          }
+                          if (xdLib.isEmpty() || !new File(xdOut, xdLib).isFile()) {
+                              xdLib = "";
+                              File[] xdSo = xdOut.listFiles();
+                              if (xdSo != null) {
+                                  for (File xdS : xdSo) {
+                                      if (xdS.getName().endsWith(".so")) { xdLib = xdS.getName(); break; }
+                                  }
+                              }
+                          }
+                          if (!xdLib.isEmpty()) {
+                              a.add("--vulkan_custom_driver=" + new File(xdOut, xdLib).getPath());
+                              a.add("--vulkan_hook_lib_dir=" + getApplicationInfo().nativeLibraryDir + "/");
+                          }
+                      }
+                  } catch (Exception xdEx) {
+                      android.util.Log.e("DOAX2", "custom driver setup failed", xdEx);
+                  }
+          JAVA
+          python3 - <<'PY'
+          import os, pathlib, sys
+          p = pathlib.Path(os.environ["SRC"]) / "android/src/org/doax2recomp/LauncherActivity.java"
+          text = p.read_text()
+          if "vulkan_custom_driver" in text:
+              print("already patched"); sys.exit(0)
+          anchor = 'a.add("--hid_mappings_file=" + new File(root, "gamecontrollerdb.txt").getPath());'
+          if text.count(anchor) != 1:
+              sys.exit(f"anchor found {text.count(anchor)} times; LauncherActivity changed upstream?")
+          add = pathlib.Path(os.environ["RUNNER_TEMP"], "driver_patch.java.txt").read_text()
+          p.write_text(text.replace(anchor, anchor + "\n" + add))
+          print("patched launcher for custom drivers")
+          PY
+
       - name: Java, resources, libraries, sign (APK)
         run: |
           cd "$SRC"
@@ -539,6 +650,18 @@ jobs:
             [ -n "$f" ] || { echo "::error::$n was not built"; exit 1; }
             "$PRE/bin/llvm-strip" --strip-unneeded -o "$LIBS/$n" "$f"
           done
+          # libadrenotools hook libraries: loaded from the app's native library folder
+          if [ -f "$SRC/android/third_party/libadrenotools/CMakeLists.txt" ]; then
+            for n in libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
+              f="$(find "$OUT/game" -type f -name "$n" 2>/dev/null | head -1)"
+              if [ -z "$f" ]; then
+                echo "::error::$n was not built (libadrenotools). Shared libraries that were built:"
+                find "$OUT/game" -type f -name '*.so' | head -20
+                exit 1
+              fi
+              "$PRE/bin/llvm-strip" --strip-unneeded -o "$LIBS/$n" "$f"
+            done
+          fi
 
           python3 - "$APK_WORK/unsigned.apk" "$APK_WORK/dex/classes.dex" "$LIBS" <<'PY'
           import sys, zipfile, pathlib
