@@ -476,6 +476,21 @@ jobs:
             -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_FIDELITYFX=OFF
           cmake --build "$OUT/game" --target doax2 -- -k 0
 
+          # libadrenotools hook libs are standalone targets that doax2 doesn't
+          # depend on, so "--target doax2" never builds them. Build them explicitly.
+          if [ -f "$SRC/android/third_party/libadrenotools/CMakeLists.txt" ]; then
+            mapfile -t HOOK_TARGETS < <(ninja -C "$OUT/game" -t targets all \
+              | sed -nE 's/^(([^:]*\/)?lib(hook_impl|main_hook|file_redirect_hook|gsl_alloc_hook)\.so): .*/\1/p' \
+              | sort -u)
+            if [ "${#HOOK_TARGETS[@]}" -eq 0 ]; then
+              echo "::error::No libadrenotools hook targets in the build graph. Targets mentioning hook/adreno:"
+              ninja -C "$OUT/game" -t targets all | grep -iE 'hook|adreno' | head -40
+              exit 1
+            fi
+            printf 'Building hook target: %s\n' "${HOOK_TARGETS[@]}"
+            ninja -C "$OUT/game" "${HOOK_TARGETS[@]}"
+          fi
+
       - name: Patch launcher - read extra args from "DOAX2 Recomp/extra_args.txt" (on-device experiments)
         run: |
           python3 - <<'PY'
