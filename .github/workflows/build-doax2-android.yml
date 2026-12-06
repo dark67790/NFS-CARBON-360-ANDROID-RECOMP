@@ -1,3 +1,4 @@
+
 name: Build DOAX2 Android (arm64 runner)
 
 # Put this next to your Carbon workflow in .github/workflows/.
@@ -458,6 +459,45 @@ jobs:
           print("patched present limiter")
           PY
 
+      - name: Patch SDK - keep waiting when an unlimited fence wait returns early (Turnip)
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+          p = pathlib.Path(os.environ["SDK_DIR"]) / "src/graphics/vulkan/command_processor.cpp"
+          text = p.read_text()
+          if "doax2_wait_timeouts" in text:
+              print("already patched"); sys.exit(0)
+          pat = re.compile(
+              r"^([ \t]*)dfn\.vkWaitForFences\(device, uint32_t\(await_submission - submission_completed_\),\s*"
+              r"submissions_in_flight_fences_\.data\(\), VK_TRUE, UINT64_MAX\);", re.M)
+          found = pat.findall(text)
+          if len(found) != 1:
+              sys.exit(f"wait call found {len(found)} times; command_processor.cpp changed upstream?")
+          def repl(m):
+              ind = m.group(1)
+              lines = [
+                  "// Some Turnip builds return VK_TIMEOUT early from an unlimited wait; keep waiting so",
+                  "// resources the GPU is still using are not reused.",
+                  "{",
+                  "  VkResult await_result;",
+                  "  do {",
+                  "    await_result = dfn.vkWaitForFences(device, uint32_t(await_submission - submission_completed_),",
+                  "                                       submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);",
+                  "    if (await_result == VK_TIMEOUT) {",
+                  "      static int doax2_wait_timeouts = 0;",
+                  "      if (doax2_wait_timeouts++ < 20) {",
+                  '        REXGPU_ERROR("vkWaitForFences returned VK_TIMEOUT on an unlimited wait; waiting again");',
+                  "      }",
+                  "      std::this_thread::yield();",
+                  "    }",
+                  "  } while (await_result == VK_TIMEOUT);",
+                  "}",
+              ]
+              return "\n".join(ind + l for l in lines)
+          p.write_text(pat.sub(repl, text, count=1))
+          print("patched fence wait")
+          PY
+
       - name: Native libraries (NDK, as build-android.ps1)
         if: "!inputs.skip_native"
         run: |
@@ -475,21 +515,6 @@ jobs:
             -DREXGLUE_HOST_TOOL="$HOST_TOOL" \
             -DREXGLUE_BUILD_TESTS=OFF -DREXGLUE_ENABLE_FIDELITYFX=OFF
           cmake --build "$OUT/game" --target doax2 -- -k 0
-
-          # libadrenotools hook libs are standalone targets that doax2 doesn't
-          # depend on, so "--target doax2" never builds them. Build them explicitly.
-          if [ -f "$SRC/android/third_party/libadrenotools/CMakeLists.txt" ]; then
-            mapfile -t HOOK_TARGETS < <(ninja -C "$OUT/game" -t targets all \
-              | sed -nE 's/^(([^:]*\/)?lib(hook_impl|main_hook|file_redirect_hook|gsl_alloc_hook)\.so): .*/\1/p' \
-              | sort -u)
-            if [ "${#HOOK_TARGETS[@]}" -eq 0 ]; then
-              echo "::error::No libadrenotools hook targets in the build graph. Targets mentioning hook/adreno:"
-              ninja -C "$OUT/game" -t targets all | grep -iE 'hook|adreno' | head -40
-              exit 1
-            fi
-            printf 'Building hook target: %s\n' "${HOOK_TARGETS[@]}"
-            ninja -C "$OUT/game" "${HOOK_TARGETS[@]}"
-          fi
 
       - name: Patch launcher - read extra args from "DOAX2 Recomp/extra_args.txt" (on-device experiments)
         run: |
@@ -611,6 +636,9 @@ jobs:
                           if (!xdLib.isEmpty()) {
                               a.add("--vulkan_custom_driver=" + new File(xdOut, xdLib).getPath());
                               a.add("--vulkan_hook_lib_dir=" + getApplicationInfo().nativeLibraryDir + "/");
+                              // Other Xbox 360 ports on Turnip render with sysmem; GMEM hangs the GPU here.
+                              // To go back to GMEM, add a bare --vulkan_tu_debug= line to the extra args file.
+                              a.add("--vulkan_tu_debug=sysmem");
                           }
                       }
                   } catch (Exception xdEx) {
