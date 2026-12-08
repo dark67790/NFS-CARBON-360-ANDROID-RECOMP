@@ -19,9 +19,9 @@ on:
         type: boolean
         default: false
       doax2_ref:
-        description: "DOAX2 commit/tag to build (default = v1.2.2)"
+        description: "DOAX2 branch, tag or commit to build (default = the fork's main branch)"
         type: string
-        default: "ba915ce"
+        default: "main"
       skip_sdk_build:
         description: "Reuse the rexglue host tool built by a previous run"
         type: boolean
@@ -48,7 +48,7 @@ permissions:
   contents: read
 
 env:
-  DOAX2_REPO: https://github.com/hibikifukui22/Dead-or-Alive-Xtreme-2-Recompilation.git
+  DOAX2_REPO: https://github.com/hanatanabata/Dead-or-Alive-Xtreme-2-Recompilation.git
   DOAX2_REF: ${{ inputs.doax2_ref }}
   # default.xex of the retail disc (title ID 544307D2), from the DOAX2 README
   XEX_SHA256: c4a14853e1f7af951be34f380604113703638780b36d5e74e674fe7431992870
@@ -251,8 +251,15 @@ jobs:
           cd "$W"
           [ -d doax2-src/.git ] || git clone "$DOAX2_REPO" doax2-src
           cd doax2-src
-          git fetch --tags origin
-          git checkout --force "$DOAX2_REF"
+          # An existing clone may still point at the old repository
+          git remote set-url origin "$DOAX2_REPO"
+          git fetch --tags --force origin
+          if git rev-parse --verify -q "origin/$DOAX2_REF" >/dev/null; then
+            git checkout --force --detach "origin/$DOAX2_REF"
+          else
+            git checkout --force --detach "$DOAX2_REF"
+          fi
+          echo "Building $(git remote get-url origin) at $(git log -1 --format='%h %s')"
           git submodule sync --recursive
           want="$(git ls-tree HEAD sdk/rexglue-sdk | awk '{print $3}')"
           have="$(git -C sdk/rexglue-sdk rev-parse HEAD 2>/dev/null || true)"
@@ -641,6 +648,171 @@ jobs:
           add = pathlib.Path(os.environ["RUNNER_TEMP"], "driver_patch.java.txt").read_text()
           p.write_text(text.replace(anchor, anchor + "\n" + add))
           print("patched launcher for custom drivers")
+          PY
+
+      - name: Patch launcher - 30 FPS only, Import Driver button in place of the frame-rate buttons
+        run: |
+          cat > "$RUNNER_TEMP/xd_methods.java.txt" <<'JAVA'
+              // ---- custom GPU driver (Turnip): import / clear ----
+              private static final int XD_REQUEST = 2;
+
+              private File xdNewestZip() {
+                  File[] files = new File(root, "drivers").listFiles();
+                  File best = null;
+                  if (files != null) {
+                      for (File f : files) {
+                          if (f.isFile() && f.getName().toLowerCase().endsWith(".zip")
+                                  && (best == null || f.lastModified() > best.lastModified())) {
+                              best = f;
+                          }
+                      }
+                  }
+                  return best;
+              }
+
+              private String xdActiveName() {
+                  File z = xdNewestZip();
+                  if (z == null) return "phone's driver";
+                  String n = z.getName();
+                  n = n.substring(0, n.length() - 4);
+                  return n.length() > 26 ? n.substring(0, 25) + "..." : n;
+              }
+
+              private void xdPick() {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  startActivityForResult(i, XD_REQUEST);
+              }
+
+              private void xdClear() {
+                  File[] files = new File(root, "drivers").listFiles();
+                  if (files != null) {
+                      for (File f : files) {
+                          if (f.isFile() && f.getName().toLowerCase().endsWith(".zip")) f.delete();
+                      }
+                  }
+                  File[] unpacked = getFilesDir().listFiles();
+                  if (unpacked != null) {
+                      for (File d : unpacked) {
+                          if (d.isDirectory() && d.getName().startsWith("driver-")) {
+                              File[] inner = d.listFiles();
+                              if (inner != null) {
+                                  for (File x : inner) x.delete();
+                              }
+                              d.delete();
+                          }
+                      }
+                  }
+              }
+
+              private void xdHandlePick(int resultCode, Intent data) {
+                  if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+                  try {
+                      Uri uri = data.getData();
+                      String name = "driver.zip";
+                      android.database.Cursor cur = getContentResolver().query(uri, null, null, null, null);
+                      if (cur != null) {
+                          try {
+                              int ix = cur.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                              if (ix >= 0 && cur.moveToFirst() && cur.getString(ix) != null) name = cur.getString(ix);
+                          } finally {
+                              cur.close();
+                          }
+                      }
+                      name = name.replaceAll("[^A-Za-z0-9._-]", "_");
+                      if (!name.toLowerCase().endsWith(".zip")) name = name + ".zip";
+                      File dir = new File(root, "drivers");
+                      dir.mkdirs();
+                      File tmp = new File(dir, "incoming.tmp");
+                      try (java.io.InputStream xin = getContentResolver().openInputStream(uri);
+                           java.io.FileOutputStream xout = new java.io.FileOutputStream(tmp)) {
+                          byte[] buf = new byte[65536];
+                          int n;
+                          while ((n = xin.read(buf)) > 0) xout.write(buf, 0, n);
+                      }
+                      boolean hasLib = false;
+                      try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(tmp)) {
+                          java.util.Enumeration<? extends java.util.zip.ZipEntry> en = zf.entries();
+                          while (en.hasMoreElements()) {
+                              if (en.nextElement().getName().endsWith(".so")) {
+                                  hasLib = true;
+                                  break;
+                              }
+                          }
+                      }
+                      if (!hasLib) {
+                          tmp.delete();
+                          android.widget.Toast.makeText(this, "That ZIP has no driver (.so) inside.",
+                                  android.widget.Toast.LENGTH_LONG).show();
+                          return;
+                      }
+                      xdClear();
+                      File dest = new File(dir, name);
+                      if (!tmp.renameTo(dest)) throw new java.io.IOException("could not save the driver");
+                      android.widget.Toast.makeText(this, "Driver imported: " + name,
+                              android.widget.Toast.LENGTH_LONG).show();
+                  } catch (Exception e) {
+                      android.widget.Toast.makeText(this, "Could not import that driver: " + e.getMessage(),
+                              android.widget.Toast.LENGTH_LONG).show();
+                  }
+                  if (view != null) view.invalidate();
+              }
+          JAVA
+          python3 - <<'PY'
+          import os, pathlib, re, sys
+          p = pathlib.Path(os.environ["SRC"]) / "android/src/org/doax2recomp/LauncherActivity.java"
+          text = p.read_text()
+          if "xdPick" in text:
+              print("already patched"); sys.exit(0)
+          methods = pathlib.Path(os.environ["RUNNER_TEMP"], "xd_methods.java.txt").read_text()
+
+          def once(s, needle):
+              if s.count(needle) != 1:
+                  sys.exit("anchor found %d times: %r (launcher changed upstream?)" % (s.count(needle), needle))
+
+          # 1) always 30 FPS
+          a = '        boolean fps60 = getInt("fps", 60) == 60;'
+          once(text, a)
+          text = text.replace(a, '        boolean fps60 = false;  // 30 FPS only')
+
+          # 2) cap presents at 30 by default (the extra args file can still override it)
+          a = '        a.add("--vsync=" + getBool("vsync", true));'
+          once(text, a)
+          text = text.replace(a, a + '\n        a.add("--doax2_present_limit_hz=30");')
+
+          # 3) V-Sync help text no longer talks about 60 FPS
+          a = 'stay on for 60 FPS: without it the game can run too fast.'
+          once(text, a)
+          text = text.replace(a, 'stay on: without it the game can run too fast.')
+
+          # 4) main page: replace the FRAME RATE label + 30/60 buttons with the driver controls
+          pat = re.compile(r'centered\(c, "FRAME RATE".*?"60 FPS".*?\n[ \t]*\}\);', re.S)
+          found = pat.findall(text)
+          if len(found) != 1:
+              sys.exit("FRAME RATE block found %d times (launcher changed upstream?)" % len(found))
+          new_block = "\n".join([
+              'centered(c, "GRAPHICS DRIVER: " + xdActiveName(), new RectF(50, y, DESIGN_W - 50, y + 40), 26, true, Color.WHITE);',
+              '            y += 52;',
+              '            button(c, new RectF(50, y, 435, y + 90), "IMPORT DRIVER", 32, 0, LauncherActivity.this::xdPick);',
+              '            button(c, new RectF(465, y, DESIGN_W - 50, y + 90), "PHONE DRIVER", 32, 0, () -> {',
+              '                xdClear();',
+              '                invalidate();',
+              '            });',
+          ])
+          text = pat.sub(lambda m: new_block, text, count=1)
+
+          # 5) picker result goes to the driver import
+          a = '        super.onActivityResult(requestCode, resultCode, data);\n'
+          once(text, a)
+          text = text.replace(a, a + '        if (requestCode == XD_REQUEST) {\n            xdHandlePick(resultCode, data);\n            return;\n        }\n')
+
+          # 6) the helper methods, placed just before launch()
+          a = '    private void launch() {'
+          once(text, a)
+          text = text.replace(a, methods + a)
+          p.write_text(text)
+          print("patched launcher: 30 FPS only + driver import")
           PY
 
       - name: Java, resources, libraries, sign (APK)
